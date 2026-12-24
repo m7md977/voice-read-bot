@@ -10,12 +10,15 @@ import {
   StreamType,
   entersState,
 } from '@discordjs/voice';
-import { Guild, TextBasedChannel, VoiceBasedChannel, GuildMember } from 'discord.js';
+import { Guild, GuildTextBasedChannel, VoiceBasedChannel, GuildMember } from 'discord.js';
+import config from '../../config';
 import { logger } from '../logging';
-import config, { ELEVENLABS_MODELS } from '../../config';
-import { Readable } from 'stream';
 import { EmojiProcessor } from './EmojiProcessor';
-import { userVoiceStore } from './UserVoiceStore';
+import { userVoiceStore } from '../storage/UserVoiceStore';
+import { guildSettingsStore } from '../storage/GuildSettingsStore';
+import { requestSpeech, SpeechResult } from './elevenlabs';
+import { applySpeed } from './speed';
+import { buildPanel } from './panel';
 
 type QueueItem = {
   text: string;
@@ -26,25 +29,18 @@ type QueueItem = {
 };
 
 type VoiceReadOptions = {
-  speed: number;
-  /** Resource volume multiplier: 1 = normal, 0-2 supported (inline volume transform) */
-  volume: number;
   maxLength: number;
   filterLinks: boolean;
   pauseOnVoiceActivity: boolean;
   processEmojis: boolean;
   emojiMode: 'replace' | 'explain' | 'both';
   bypassRole?: string;
-  modelId?: string;
-  voiceId?: string;
 };
 
-type SessionKey = string; // `${guildId}:${voiceChannelId}`
-
-class VoiceReadSession {
+export class VoiceReadSession {
   public readonly guild: Guild;
   public readonly voiceChannel: VoiceBasedChannel;
-  public readonly sourceTextChannel: TextBasedChannel;
+  public readonly sourceTextChannel: GuildTextBasedChannel;
   public readonly options: VoiceReadOptions;
   private connection: VoiceConnection | null = null;
   private player: AudioPlayer | null = null;
@@ -59,10 +55,12 @@ class VoiceReadSession {
   private lastSpokenUserTag: string | null = null;
   /** Discord message ID of the item currently being (or about to be) spoken, for edit/delete tracking */
   private currentMessageId: string | null = null;
-  /** Discord message ID of the public control message with reaction controls (skip/stop) */
-  private statusMessageId: string | null = null;
-  /** Discord message ID of the live "Now Reading" display with the same reaction controls */
-  private nowPlayingMessageId: string | null = null;
+  /** Discord message ID of the control panel (current message + buttons) */
+  private panelMessageId: string | null = null;
+  /** What the panel shows as being read right now */
+  private currentText: string | null = null;
+  /** Tell the channel about a text-to-speech problem once, not for every message */
+  private failureNotified = false;
   private readonly EMPTY_CHANNEL_TIMEOUT = 30000; // 30 seconds
   private readonly VOICE_ACTIVITY_PAUSE = 2500; // 2.5 seconds after speaking stops (more natural)
   private readonly MIN_SPEAKING_DURATION = 700; // Ignore brief sounds under 0.7s
@@ -71,7 +69,7 @@ class VoiceReadSession {
   private readonly MAX_CONNECTION_RETRIES = 3;
   private readonly CONNECTION_RETRY_DELAY = 5000; // 5 seconds
 
-  constructor(guild: Guild, voiceChannel: VoiceBasedChannel, sourceTextChannel: TextBasedChannel, options: VoiceReadOptions) {
+  constructor(guild: Guild, voiceChannel: VoiceBasedChannel, sourceTextChannel: GuildTextBasedChannel, options: VoiceReadOptions) {
     this.guild = guild;
     this.voiceChannel = voiceChannel;
     this.sourceTextChannel = sourceTextChannel;
@@ -92,6 +90,10 @@ class VoiceReadSession {
         this.currentMessageId = null;
         void this.playNext();
       });
+      this.player.on(AudioPlayerStatus.Playing, () => {
+        // Paused while this message was still being prepared: hold it until resume
+        if (this.isPaused) this.player?.pause();
+      });
       this.player.on('error', (err) => {
         logger.error('VOICE_READ', 'Audio player error', err);
         this.isPlaying = false;
@@ -100,7 +102,9 @@ class VoiceReadSession {
       });
     }
 
-    await this.establishVoiceConnection();
+    // Fail straight away on the first connect so the user hears about it;
+    // retries are for connections lost later on.
+    await this.establishVoiceConnection(false);
 
     // Start monitoring for empty channel
     this.startEmptyChannelMonitoring();
@@ -111,7 +115,7 @@ class VoiceReadSession {
     }
   }
 
-  private async establishVoiceConnection(): Promise<void> {
+  private async establishVoiceConnection(retry = true): Promise<void> {
     if (this.destroyed) return;
     
     try {
@@ -147,7 +151,7 @@ class VoiceReadSession {
       this.connection = null;
       
       // Retry if we haven't exceeded max retries
-      if (this.connectionRetryCount < this.MAX_CONNECTION_RETRIES && !this.destroyed) {
+      if (retry && this.connectionRetryCount < this.MAX_CONNECTION_RETRIES && !this.destroyed) {
         this.connectionRetryCount++;
         logger.info('VOICE_READ', `Retrying connection (${this.connectionRetryCount}/${this.MAX_CONNECTION_RETRIES}) in ${this.CONNECTION_RETRY_DELAY}ms`);
         
@@ -158,10 +162,8 @@ class VoiceReadSession {
             // and could crash the process.
             void this.establishVoiceConnection().catch(retryError => {
               logger.error('VOICE_READ', 'Voice connection retries exhausted', retryError);
-              if (this.sourceTextChannel && 'send' in this.sourceTextChannel && typeof this.sourceTextChannel.send === 'function') {
-                this.sourceTextChannel.send('❌ Could not connect to the voice channel. Voice reading has stopped.').catch(() => {});
-              }
-              voiceReadManager.stopSession(this.guild.id, this.voiceChannel.id);
+              this.notify('❌ I lost the voice channel and could not get back in. Use `/read` to start again.');
+              voiceReadManager.endSession(this);
             });
           }
         }, this.CONNECTION_RETRY_DELAY);
@@ -170,7 +172,7 @@ class VoiceReadSession {
       }
       
       // Max retries exceeded or destroyed
-      throw new Error(`Failed to connect to voice channel after ${this.MAX_CONNECTION_RETRIES} attempts: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      throw new Error(`Failed to connect to voice channel: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
   }
 
@@ -203,11 +205,8 @@ class VoiceReadSession {
             if (!this.destroyed) {
               void this.establishVoiceConnection().catch(error => {
                 logger.error('VOICE_READ', 'Failed to re-establish connection after disconnect', error);
-                // Notify through text channel if possible
-                if (this.sourceTextChannel && 'send' in this.sourceTextChannel && typeof this.sourceTextChannel.send === 'function') {
-                  this.sourceTextChannel.send('❌ Voice connection lost and could not be recovered. Voice reading has stopped.').catch(() => {});
-                }
-                this.stop();
+                this.notify('❌ I lost the voice channel and could not get back in. Use `/read` to start again.');
+                voiceReadManager.endSession(this);
               });
             }
           }, this.CONNECTION_RETRY_DELAY);
@@ -360,61 +359,30 @@ class VoiceReadSession {
     }
   }
 
-  private async synthesize(text: string, voiceIdOverride?: string): Promise<NodeJS.ReadableStream | Buffer | null> {
-    try {
-      // Always use ElevenLabs for voice features
-      const stream = await this.synthesizeWithElevenLabs(text, voiceIdOverride);
-      if (stream) return stream;
-    } catch (err) {
-      logger.warn('VOICE_READ', 'ElevenLabs TTS failed', err);
+  private async synthesize(text: string, userId?: string): Promise<SpeechResult> {
+    const settings = guildSettingsStore.get(this.guild.id);
+    const personalVoiceId = userId ? userVoiceStore.resolve(this.guild.id, userId) : undefined;
+
+    if (personalVoiceId) {
+      const result = await requestSpeech(text, personalVoiceId, settings.model);
+      // A bad key, rate limit or network problem would fail with any voice
+      if (result.ok || [0, 401, 429].includes(result.status)) return result;
+      logger.warn('VOICE_READ', `Personal voice of user ${userId} failed, using the server voice instead`);
     }
-    return null;
+    return requestSpeech(text, settings.voiceId, settings.model);
   }
 
-  private async synthesizeWithElevenLabs(text: string, voiceIdOverride?: string): Promise<Readable | null> {
-    try {
-      if (!config.elevenLabsApiKey) return null;
-      const voiceId = voiceIdOverride || this.options.voiceId || config.elevenLabsVoiceId || '21m00Tcm4TlvDq8ikWAM'; // default (Alloy-like) if unset
-      const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}/stream`;
+  private notifySpeechFailure(code: string): void {
+    if (this.failureNotified) return;
+    this.failureNotified = true;
+    this.notify(code === 'quota_exceeded'
+      ? '⚠️ The ElevenLabs credits have run out, so I can\'t read messages right now.'
+      : '⚠️ ElevenLabs could not read that message. I\'ll keep trying with the next ones.');
+  }
 
-      // Get model settings (Flash v2.5 is the current low-latency default)
-      const modelId = this.options.modelId || config.elevenLabsTtsModelId || 'eleven_flash_v2_5';
-      const model = ELEVENLABS_MODELS[modelId] || ELEVENLABS_MODELS.eleven_flash_v2_5;
-      
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'xi-api-key': config.elevenLabsApiKey,
-          'Content-Type': 'application/json',
-          'Accept': 'audio/mpeg',
-        },
-        body: JSON.stringify({ 
-          text, 
-          model_id: model.id,
-          voice_settings: { 
-            ...model.defaultSettings,
-            speed: this.options.speed 
-          } 
-        }),
-      });
-      if (!res.ok || !res.body) {
-        const errorText = await res.text().catch(() => 'No error details available');
-        logger.warn('VOICE_READ', `ElevenLabs TTS HTTP ${res.status}`, {
-          error: errorText,
-          modelId: model.id,
-          voiceId,
-          settings: model.defaultSettings
-        });
-        return null;
-      }
-      // Convert web ReadableStream to Node Readable
-      // @ts-ignore Node 18: res.body is a web ReadableStream
-      const nodeStream = Readable.fromWeb ? Readable.fromWeb(res.body) : (res as any).body;
-      return nodeStream as Readable;
-    } catch (err) {
-      logger.warn('VOICE_READ', 'ElevenLabs TTS failed', err);
-      return null;
-    }
+  /** Best-effort message to the text channel */
+  private notify(content: string): void {
+    this.sourceTextChannel.send(content).catch(() => { /* no permission to post */ });
   }
 
   private async playNext(): Promise<void> {
@@ -429,37 +397,47 @@ class VoiceReadSession {
     }
     
     const next = this.queue.shift();
-    if (!next) return;
+    if (!next) {
+      if (this.currentText !== null) {
+        this.currentText = null;
+        void this.refreshPanel();
+      }
+      return;
+    }
     this.isPlaying = true;
     this.currentMessageId = next.messageId ?? null;
 
     const shouldAnnounceName = Boolean(next.userTag) && next.userTag !== this.lastSpokenUserTag;
     const textToSpeak = shouldAnnounceName ? `${next.userTag}: ${next.text}` : next.text;
     this.lastSpokenUserTag = next.userTag ?? null;
-    const assignedVoiceId = next.userId ? userVoiceStore.get(this.guild.id, next.userId) : undefined;
-    const source = await this.synthesize(textToSpeak, assignedVoiceId);
-    if (!source) {
+    const speech = await this.synthesize(textToSpeak, next.userId);
+    if (this.destroyed) {
+      if (speech.ok) speech.audio.destroy();
+      return;
+    }
+    if (!speech.ok) {
+      this.notifySpeechFailure(speech.code);
       this.isPlaying = false;
       return void this.playNext();
     }
-    // If the message was deleted/edited away while we were synthesizing, discard it
+    this.failureNotified = false;
+    // If the message was deleted or skipped while we were synthesizing, discard it
     if (next.messageId && this.currentMessageId !== next.messageId) {
       logger.info('VOICE_READ', 'Message was removed while synthesizing - skipping playback');
+      speech.audio.destroy();
       this.isPlaying = false;
       return void this.playNext();
     }
 
     try {
-      const resource = createAudioResource(source as Readable, {
-        inputType: StreamType.Arbitrary,
-        inlineVolume: true,
-      });
-      // Volume is applied after creation via the inline volume transformer
-      resource.volume?.setVolume(this.options.volume);
+      const { speed, volume } = guildSettingsStore.get(this.guild.id);
+      const resource = speed === 1
+        ? createAudioResource(speech.audio, { inputType: StreamType.Arbitrary, inlineVolume: true })
+        : createAudioResource(applySpeed(speech.audio, speed), { inputType: StreamType.Raw, inlineVolume: true });
+      resource.volume?.setVolume(volume / 100);
       this.player.play(resource);
-      // Fire-and-forget: keep the live "Now Reading" message in sync so the
-      // reaction controls are always visible at the bottom of the channel
-      void this.updateNowPlayingMessage(textToSpeak).catch(() => {});
+      this.currentText = textToSpeak;
+      void this.refreshPanel();
     } catch (err) {
       logger.error('VOICE_READ', 'Failed to create/play resource', err);
       this.isPlaying = false;
@@ -570,8 +548,7 @@ class VoiceReadSession {
 
   public stop(): void {
     this.destroyed = true;
-    this.deleteStatusMessage();
-    this.deleteNowPlayingMessage();
+    this.deletePanel();
     this.clearEmptyChannelTimer();
     this.clearVoiceActivityTimer();
     this.speakingUsers.clear();
@@ -588,7 +565,9 @@ class VoiceReadSession {
   public skipCurrent(): boolean {
     if (!this.player || !this.isPlaying) return false;
     
-    // Stop current playback, which will trigger playNext
+    // Stopping playback triggers playNext. If the audio is still being prepared
+    // there is nothing to stop yet, so clearing the ID makes playNext discard it.
+    this.currentMessageId = null;
     try {
       this.player.stop();
       logger.info('VOICE_READ', 'Skipped current message');
@@ -650,86 +629,40 @@ class VoiceReadSession {
     return true;
   }
 
-  /** Store the ID of the public control message so reactions can be matched to this session */
-  public setStatusMessage(messageId: string): void {
-    this.statusMessageId = messageId;
+  public renderPanel() {
+    return buildPanel({
+      voiceChannelId: this.voiceChannel.id,
+      currentText: this.currentText,
+      queueSize: this.queue.length,
+      isPaused: this.isPaused
+    });
   }
 
-  public getStatusMessageId(): string | null {
-    return this.statusMessageId;
-  }
-
-  /** True if the given message belongs to this session's reaction controls (start message or live "Now Reading") */
-  public ownsControlMessage(messageId: string): boolean {
-    return this.statusMessageId === messageId || this.nowPlayingMessageId === messageId;
-  }
-
-  /**
-   * Post (first time) or update the live "Now Reading" message in the source
-   * text channel so the skip/stop reactions are always visible without
-   * scrolling up to the session start message. Fire-and-forget: playback is
-   * never delayed by this.
-   */
-  private async updateNowPlayingMessage(spokenText: string): Promise<void> {
-    if (this.destroyed) return;
-
-    const channel = this.sourceTextChannel;
-    if (!channel || !('send' in channel) || typeof channel.send !== 'function') return;
-
-    // Keep embeds well under the limits for long messages
-    const preview = spokenText.length > 300 ? `${spokenText.slice(0, 297)}…` : spokenText;
-    const payload = {
-      embeds: [{
-        color: 0x2db466,
-        title: '🔊 Now Reading',
-        description: preview,
-        footer: { text: 'React ⏭️ to skip, ⏹️ to stop' }
-      }]
-    };
-
-    // Update the existing display in place when we have one
-    if (this.nowPlayingMessageId && 'messages' in channel && typeof channel.messages?.edit === 'function') {
-      try {
-        await channel.messages.edit(this.nowPlayingMessageId, payload);
-        return;
-      } catch {
-        // Message may have been deleted — fall through and post a new one
-        this.nowPlayingMessageId = null;
-      }
+  /** Post the control panel at the bottom of the channel, replacing any earlier one */
+  public async postPanel(): Promise<void> {
+    this.deletePanel();
+    const message = await this.sourceTextChannel.send(this.renderPanel());
+    if (this.destroyed) {
+      void message.delete().catch(() => { /* already gone */ });
+      return;
     }
+    this.panelMessageId = message.id;
+  }
 
+  /** Fire-and-forget: playback never waits for the panel */
+  private async refreshPanel(): Promise<void> {
+    if (this.destroyed || !this.panelMessageId) return;
     try {
-      const message = await channel.send(payload);
-      this.nowPlayingMessageId = message.id;
-      await message.react('⏭️');
-      await message.react('⏹️');
+      await this.sourceTextChannel.messages.edit(this.panelMessageId, this.renderPanel());
     } catch (error) {
-      logger.warn('VOICE_READ', 'Could not post the "Now Reading" status message', error);
+      logger.debug('VOICE_READ', 'Could not update the control panel', error);
     }
   }
 
-  /** Best-effort deletion of the control message when the session ends */
-  private deleteStatusMessage(): void {
-    const messageId = this.statusMessageId;
-    this.statusMessageId = null;
-    if (!messageId) return;
-
-    const channel = this.sourceTextChannel;
-    if (channel && 'send' in channel && typeof channel.send === 'function') {
-      void channel.messages.delete(messageId).catch(() => {/* message may already be gone */});
-    }
-  }
-
-  /** Best-effort deletion of the live "Now Reading" message when the session ends */
-  private deleteNowPlayingMessage(): void {
-    const messageId = this.nowPlayingMessageId;
-    this.nowPlayingMessageId = null;
-    if (!messageId) return;
-
-    const channel = this.sourceTextChannel;
-    if (channel && 'send' in channel && typeof channel.send === 'function') {
-      void channel.messages.delete(messageId).catch(() => {/* message may already be gone */});
-    }
+  private deletePanel(): void {
+    const messageId = this.panelMessageId;
+    this.panelMessageId = null;
+    if (messageId) void this.sourceTextChannel.messages.delete(messageId).catch(() => { /* already gone */ });
   }
 
   public clearQueue(): number {
@@ -737,24 +670,6 @@ class VoiceReadSession {
     this.queue = [];
     logger.info('VOICE_READ', `Cleared ${clearedCount} message(s) from queue`);
     return clearedCount;
-  }
-
-  public getQueueSize(): number {
-    return this.queue.length;
-  }
-
-  public getStatus(): { 
-    queueSize: number; 
-    isPlaying: boolean; 
-    isPaused: boolean; 
-    voiceActivityPaused: boolean;
-  } {
-    return {
-      queueSize: this.queue.length,
-      isPlaying: this.isPlaying,
-      isPaused: this.isPaused,
-      voiceActivityPaused: this.voiceActivityPaused
-    };
   }
 
   private startEmptyChannelMonitoring(): void {
@@ -775,11 +690,8 @@ class VoiceReadSession {
             logger.info('VOICE_READ', `Voice channel ${this.voiceChannel.name} is empty, starting ${this.EMPTY_CHANNEL_TIMEOUT/1000}s countdown`);
             this.emptyChannelTimer = setTimeout(() => {
               logger.info('VOICE_READ', `Auto-leaving empty voice channel: ${this.voiceChannel.name}`);
-              if (this.sourceTextChannel && 'send' in this.sourceTextChannel && typeof this.sourceTextChannel.send === 'function') {
-                this.sourceTextChannel.send('🔇 Voice channel is empty, leaving automatically...').catch(() => {});
-              }
-              // Notify manager to clean up this session
-              voiceReadManager.stopSession(this.guild.id, this.voiceChannel.id);
+              this.notify('🔇 Everyone left the voice channel, so I left too.');
+              voiceReadManager.endSession(this);
             }, this.EMPTY_CHANNEL_TIMEOUT);
           }
         } else {
@@ -807,189 +719,53 @@ class VoiceReadSession {
   }
 }
 
+/** Discord allows a bot in one voice channel per server, so there is one session per server. */
 export class VoiceReadManager {
-  private sessions = new Map<SessionKey, VoiceReadSession>();
-  private textChannelIndex = new Map<string, SessionKey>();
+  private sessions = new Map<string, VoiceReadSession>(); // guildId -> session
 
-  private key(guildId: string, voiceChannelId: string): SessionKey {
-    return `${guildId}:${voiceChannelId}`;
-  }
+  public async startSession(guild: Guild, voiceChannel: VoiceBasedChannel, sourceTextChannel: GuildTextBasedChannel): Promise<VoiceReadSession> {
+    this.stopSession(guild.id);
 
-  public async startSession(guild: Guild, voiceChannel: VoiceBasedChannel, sourceTextChannel: TextBasedChannel, options?: Partial<VoiceReadOptions>): Promise<void> {
-    const defaultOptions: VoiceReadOptions = {
-      speed: 0.9, // Slightly slower than normal for better comprehension
-      volume: 1.0, // Normal volume
-      maxLength: 1000,
+    const session = new VoiceReadSession(guild, voiceChannel, sourceTextChannel, {
+      maxLength: 3000,
       filterLinks: true,
       pauseOnVoiceActivity: false, // Never pause for voice activity
       processEmojis: true,
-      emojiMode: 'explain' // Default to explaining emojis
-    };
-    
-    const finalOptions = { ...defaultOptions, ...options };
-    
-    const key = this.key(guild.id, voiceChannel.id);
-    
-    // Check for existing session in the same voice channel
-    let session = this.sessions.get(key);
-    if (session) {
-      logger.info('VOICE_READ_MANAGER', `Session already exists for ${voiceChannel.name}, stopping existing session`);
-      // Stop existing session before creating new one
-      session.stop();
-      this.sessions.delete(key);
-      // Clean up text channel index
-      for (const [textId, mappedKey] of this.textChannelIndex.entries()) {
-        if (mappedKey === key) this.textChannelIndex.delete(textId);
-      }
-    }
-    
-    // Check for any existing sessions from the same text channel in different voice channels
-    const existingKey = this.textChannelIndex.get(sourceTextChannel.id);
-    if (existingKey && existingKey !== key) {
-      logger.info('VOICE_READ_MANAGER', `Text channel ${sourceTextChannel.id} already has session in different voice channel, cleaning up`);
-      const existingSession = this.sessions.get(existingKey);
-      if (existingSession) {
-        existingSession.stop();
-        this.sessions.delete(existingKey);
-      }
-      this.textChannelIndex.delete(sourceTextChannel.id);
-    }
-    
-    // Create and start new session
-    session = new VoiceReadSession(guild, voiceChannel, sourceTextChannel, finalOptions);
-    this.sessions.set(key, session);
-    this.textChannelIndex.set(sourceTextChannel.id, key);
-    
+      emojiMode: 'replace', // 🔥 -> "fire"
+      bypassRole: config.bypassRoleId
+    });
+    this.sessions.set(guild.id, session);
+
     try {
       await session.start();
-      logger.info('VOICE_READ_MANAGER', `Successfully started voice reading session in ${voiceChannel.name}`);
+      logger.info('VOICE_READ_MANAGER', `Started reading in ${voiceChannel.name}`);
+      return session;
     } catch (error) {
-      // Clean up on failure
-      this.sessions.delete(key);
-      this.textChannelIndex.delete(sourceTextChannel.id);
+      this.endSession(session);
       throw error;
     }
   }
 
-  public async enqueue(guildId: string, voiceChannelId: string, text: string, userTag?: string, userId?: string, messageId?: string): Promise<void> {
-    const session = this.sessions.get(this.key(guildId, voiceChannelId));
-    if (!session) return;
-    await session.enqueue(text, userTag, userId, messageId);
+  public getSession(guildId: string): VoiceReadSession | undefined {
+    return this.sessions.get(guildId);
   }
 
-  /**
-   * Called when a source message is deleted: removes it from the queue and
-   * stops playback if it was the message being read.
-   */
-  public removeMessage(channelId: string, messageId: string): boolean {
-    const key = this.textChannelIndex.get(channelId);
-    if (!key) return false;
-    const session = this.sessions.get(key);
-    if (!session) return false;
-    return session.removeById(messageId);
+  public findSessionByTextChannel(guildId: string, textChannelId: string): VoiceReadSession | undefined {
+    const session = this.sessions.get(guildId);
+    return session?.sourceTextChannel.id === textChannelId ? session : undefined;
   }
 
-  /**
-   * Called when a source message is edited: re-filters and replaces its queued text.
-   */
-  public updateMessage(channelId: string, messageId: string, newContent: string): boolean {
-    const key = this.textChannelIndex.get(channelId);
-    if (!key) return false;
-    const session = this.sessions.get(key);
-    if (!session) return false;
-    return session.updateById(messageId, newContent);
-  }
-
-  /**
-   * Find the active session that owns the given control message — either the
-   * session start message or the live "Now Reading" display — used for
-   * reaction controls (⏭️ skip / ⏹️ stop).
-   */
-  public findSessionByStatusMessage(channelId: string, messageId: string): VoiceReadSession | null {
-    const key = this.textChannelIndex.get(channelId);
-    if (!key) return null;
-    const session = this.sessions.get(key);
-    if (!session) return null;
-    return session.ownsControlMessage(messageId) ? session : null;
-  }
-
-  public stopSession(guildId: string, voiceChannelId: string): boolean {
-    const key = this.key(guildId, voiceChannelId);
-    const session = this.sessions.get(key);
-    if (!session) return false;
+  /** Stop this exact session, leaving any newer one in the same server alone */
+  public endSession(session: VoiceReadSession): void {
     session.stop();
-    this.sessions.delete(key);
-    // Remove any text-channel index entries pointing to this session
-    for (const [textId, mappedKey] of this.textChannelIndex.entries()) {
-      if (mappedKey === key) this.textChannelIndex.delete(textId);
-    }
-    return true;
+    if (this.sessions.get(session.guild.id) === session) this.sessions.delete(session.guild.id);
   }
 
-  public getSession(guildId: string, voiceChannelId: string): VoiceReadSession | undefined {
-    return this.sessions.get(this.key(guildId, voiceChannelId));
-  }
-
-  /**
-   * Stop and clean up every active session belonging to a guild.
-   * Used when the bot is removed from a guild so timers/connections don't leak.
-   */
-  public stopAllSessionsForGuild(guildId: string): number {
-    let stopped = 0;
-    for (const [sessionKey, session] of this.sessions.entries()) {
-      if (!sessionKey.startsWith(`${guildId}:`)) continue;
-      session.stop();
-      this.sessions.delete(sessionKey);
-      for (const [textId, mappedKey] of this.textChannelIndex.entries()) {
-        if (mappedKey === sessionKey) this.textChannelIndex.delete(textId);
-      }
-      stopped++;
-    }
-    return stopped;
-  }
-
-  public pauseSession(guildId: string, voiceChannelId: string): boolean {
-    const session = this.sessions.get(this.key(guildId, voiceChannelId));
+  public stopSession(guildId: string): boolean {
+    const session = this.sessions.get(guildId);
     if (!session) return false;
-    session.pause();
+    this.endSession(session);
     return true;
-  }
-
-  public resumeSession(guildId: string, voiceChannelId: string): boolean {
-    const session = this.sessions.get(this.key(guildId, voiceChannelId));
-    if (!session) return false;
-    session.resume();
-    return true;
-  }
-
-  public findSessionByTextChannel(textChannelId: string): { guildId: string; voiceChannelId: string } | null {
-    const key = this.textChannelIndex.get(textChannelId);
-    if (!key) return null;
-    const [guildId, voiceChannelId] = key.split(':');
-    return { guildId, voiceChannelId };
-  }
-
-  public skipCurrent(guildId: string, voiceChannelId: string): boolean {
-    const session = this.sessions.get(this.key(guildId, voiceChannelId));
-    if (!session) return false;
-    return session.skipCurrent();
-  }
-
-  public clearQueue(guildId: string, voiceChannelId: string): number {
-    const session = this.sessions.get(this.key(guildId, voiceChannelId));
-    if (!session) return 0;
-    return session.clearQueue();
-  }
-
-  public getSessionStatus(guildId: string, voiceChannelId: string): { 
-    queueSize: number; 
-    isPlaying: boolean; 
-    isPaused: boolean; 
-    voiceActivityPaused: boolean;
-  } | null {
-    const session = this.sessions.get(this.key(guildId, voiceChannelId));
-    if (!session) return null;
-    return session.getStatus();
   }
 }
 

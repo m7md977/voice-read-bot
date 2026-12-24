@@ -5,63 +5,45 @@ A lightweight Discord bot that reads text messages aloud in voice channels using
 ## Features
 
 - 🎙️ **Voice Message Reading**: Joins a voice channel and reads new messages from a text channel aloud
-- 🗣️ **Multiple Voices**: Choose from a range of English and Arabic ElevenLabs voices, including a personal voice per user
-- 🎚️ **Selectable Models**: Pick the ElevenLabs model that best balances quality vs. speed
+- 🗣️ **Multiple Voices**: Choose from a range of English and Arabic ElevenLabs voices, and everyone can pick their own
+- 🔒 **Private Voices**: Add your own ElevenLabs voice (such as a clone of yourself) from inside Discord; only you can use it
+- 🎚️ **Latest ElevenLabs Models**: Uses Eleven v4 Turbo by default, with v4 and Flash v2.5 as options
 - 😊 **Emoji Processing**: Converts emojis to spoken descriptions (🔥 → "fire"), reading each unique emoji only once (😂😂😂 → one "laughing")
 - 🔗 **Link & Mention Filtering**: Strips URLs, invites, and mentions so they aren't read aloud
 - 🧹 **Markdown Cleanup**: Removes bold/italic/spoiler/code formatting before speaking
 - ⏰ **Auto-Leave**: Automatically leaves a voice channel after it's been empty for 30 seconds
 - ♻️ **Resilient Connections**: Automatically retries and recovers dropped voice connections
-- ⏭️ **Reaction Controls**: React ⏭️ / ⏹️ on the control message to skip or stop without typing a command
+- 🎛️ **Buttons**: Pause, skip, clear or stop from the control panel, without typing a command
 - ✂️ **Edit & Delete Tracking**: Editing or deleting a queued/playing message immediately stops it being read
 
 ## Commands
 
-### `/read`
+| Command | What it does |
+| --- | --- |
+| `/read` | Read this channel aloud in your voice channel |
+| `/skip` | Skip the message being read |
+| `/stop` | Stop reading and leave |
+| `/voice choose` | Pick the voice that reads **your** messages |
+| `/voice add` | Use your own ElevenLabs voice, by Voice ID |
+| `/voice remove` | Delete your own voice from the bot |
+| `/settings` | See or change the server's voice, quality, speed and volume |
+| `/help` | Short guide inside Discord |
 
-The main command for controlling voice reading.
+`/read` posts a panel showing the current message, with **Pause**, **Skip**, **Clear waiting** and **Stop** buttons. Using `/read` again moves the panel to the bottom of the channel. Anyone in the bot's voice channel can control it, and so can admins (Manage Server) from anywhere.
 
-**Options:**
+### Private voices
 
-- `action` (required):
-  - `start` — Join your voice channel and begin reading messages from the current text channel
-  - `stop` — Stop reading and leave the voice channel
-  - `pause` — Pause reading (stay connected)
-  - `resume` — Resume reading
-  - `skip` — Skip the message currently being read
-  - `clear` — Clear the pending message queue
-  - `status` — Show queue size and playback state
-- `model` (optional): ElevenLabs model to use for synthesis (e.g. v4 Turbo, Flash v2.5, Eleven v4). Defaults to the value of `ELEVENLABS_TTS_MODEL_ID`, or Flash v2.5.
-- `voice` (optional): Default voice to read with. Defaults to `ELEVENLABS_VOICE_ID`, or a Rachel-like voice. Per-user voices from `/voice` override this.
-- `speed` (optional): Speaking speed, 0.5–2.0 (1 = normal).
-- `volume` (optional): Playback volume percent, 0–200 (100 = normal; up to 200 boosts quiet voices).
+1. In ElevenLabs, copy your voice's ID. The voice must be in the same account as the bot's API key.
+2. In Discord, use `/voice add` and paste the ID. The bot tests the voice before saving it.
 
-**Example:**
+- The voice only ever reads its owner's messages, and is never listed for anyone else.
+- Once a voice is added, the bot refuses the same ID for any other member, in every server.
+- Replies are visible only to you, and the ID is not written to the logs.
+- In other servers, pick **My private voice** in `/voice choose`.
+- Admins can add a voice for a member with the `user` option. They can't replace or remove a voice the member added.
+- `/voice remove` deletes it from the bot. The voice stays in ElevenLabs.
 
-```
-/read action:start voice:George 🇬🇧 model:Eleven Flash v2.5
-```
-
-Start reading in your current voice channel, then send messages in the text channel — the bot reads each one as it arrives, prefixed with the sender's display name.
-
-### `/voice`
-
-Assign a specific ElevenLabs voice to a Discord user. That user's messages are read in their assigned voice; everyone else uses the session voice from `/read`. **Everyone can set their own voice — only admins (Manage Server permission) can set or clear a voice for another user.**
-
-**Options:**
-
-- `action` (required): `set`, `clear`, or `show`
-- `voice` (optional): Voice to assign — required when `action` is `set`
-- `user` (optional): Who to assign it to. Defaults to you.
-
-**Examples:**
-
-```
-/voice action:set voice:George 🇬🇧
-/voice action:set user:@Alex voice:Salma 🇸🇦 عربي
-/voice action:show user:@Alex
-/voice action:clear
-```
+Choices are stored on the bot's host in `data/`, which is ignored by git. Keep that folder when you move or redeploy the bot, or members will need to add their voices again.
 
 ### `/servers` *(dev only)*
 
@@ -91,7 +73,7 @@ discloud upload
 
 After the first deploy, set your secrets in the Discloud dashboard (**never commit `.env`**):
 `BOT_TOKEN`, `CLIENT_ID`, `ELEVENLABS_API_KEY`, and the rest from [`env.example`](env.example).
-Then register slash commands once from the Discloud terminal: `node dist/deploy-commands.js`.
+The bot registers its slash commands each time it starts.
 
 > The guides in [`docs/`](docs/) describe an older build-locally-and-upload-a-ZIP
 > flow; the GitHub / `discloud upload` method above is the current one.
@@ -128,7 +110,7 @@ GLOBAL_COMMANDS=true
 TTS_PROVIDER=elevenlabs
 ELEVENLABS_API_KEY=your_elevenlabs_api_key_here
 ELEVENLABS_VOICE_ID=21m00Tcm4TlvDq8ikWAM
-ELEVENLABS_TTS_MODEL_ID=eleven_flash_v2_5
+ELEVENLABS_TTS_MODEL_ID=eleven_v4_turbo
 
 # Optional: Dev server for the /servers command
 DEV_SERVER_ID=your_dev_server_id_here
@@ -141,13 +123,7 @@ JOIN_LEFT_CHANNEL=your_join_left_channel_id_here
 
 See [`docs/SETUP_ENV.md`](docs/SETUP_ENV.md) for a full walkthrough of each variable.
 
-3. **Register slash commands:**
-
-```bash
-npm run deploy-commands
-```
-
-4. **Build and run:**
+3. **Build and run:**
 
 ```bash
 npm run build   # Compile TypeScript to dist/
@@ -164,24 +140,30 @@ npm run dev
 
 The bot needs these permissions:
 
-- **Send Messages** — to reply to commands
-- **Use Slash Commands** — to register and receive `/read`
+- **Send Messages** and **Embed Links** — to post the control panel
 - **Connect** — to join voice channels
 - **Speak** — to play audio
-- **Use Voice Activity** — required to transmit voice
-- **View Channel** / **Read Message History** — to monitor the text channel for messages to read
+- **View Channel** — to see the messages to read
 
 Invite URL (replace `YOUR_CLIENT_ID`):
 
 ```
-https://discord.com/api/oauth2/authorize?client_id=YOUR_CLIENT_ID&permissions=3146752&scope=bot%20applications.commands
+https://discord.com/api/oauth2/authorize?client_id=YOUR_CLIENT_ID&permissions=3165184&scope=bot%20applications.commands
 ```
 
 ## Configuration Details
 
 ### Voices & Models
 
-Voices and their ElevenLabs IDs are defined in [`src/config.ts`](src/config.ts) and exposed as choices on the `/read` and `/voice` commands. English (US & UK) and Modern Standard / Gulf Arabic voices are included. Available models range from `eleven_v4` / `eleven_v4_turbo` (highest quality) to `eleven_flash_v2_5` (fastest/cheapest). Set a default voice/model via `ELEVENLABS_VOICE_ID` and `ELEVENLABS_TTS_MODEL_ID`, or override per-session with `/read`. Use `/voice` to pin a different voice to a specific user.
+Built-in voices are defined in [`src/config.ts`](src/config.ts): English (US & UK) and Modern Standard / Gulf Arabic. Change the server's voice and model with `/settings`; the bot-wide defaults come from `ELEVENLABS_VOICE_ID` and `ELEVENLABS_TTS_MODEL_ID`.
+
+| Model | Best for |
+| --- | --- |
+| `eleven_v4_turbo` (default) | Natural, fast speech in 90+ languages |
+| `eleven_v4` | Best quality, at about double the cost |
+| `eleven_flash_v2_5` | The quickest start, with simpler delivery |
+
+Any other model ID, including the retired `eleven_turbo_v2_5`, falls back to `eleven_v4_turbo`.
 
 ### Message Handling
 
@@ -191,24 +173,24 @@ Voices and their ElevenLabs IDs are defined in [`src/config.ts`](src/config.ts) 
 - **Length Limit**: Very long messages are skipped to avoid runaway TTS usage
 - **Queue Limit**: The per-session queue is capped (oldest dropped) to bound memory use
 - **Edit & Delete Tracking**: If a queued message is edited, its queued text is re-filtered (or dropped if the edit removes all readable content); if it's deleted, it's removed from the queue — and if it's currently playing, playback skips to the next one
-- **Reaction Controls**: Each session posts a control message in the text channel, plus a live "🔊 Now Reading" message that updates with the current message — both accept ⏭️ to skip or ⏹️ to stop (they're removed when the session ends)
+- **Voice Problems**: If a personal voice stops working, the message is read in the server voice. If ElevenLabs credits run out, the bot says so once in the channel
 
 ## Usage
 
-1. **Join a voice channel** — you must be in one to start reading
-2. **Start reading** — run `/read action:start` in a text channel
-3. **Send messages** — messages in that text channel are read aloud in order
-4. **Control playback** — use `pause` / `resume` / `skip` / `clear` / `stop` as needed
+1. **Join a voice channel**
+2. **Use `/read`** in the text channel you want read
+3. **Send messages** — they are read aloud in order
+4. **Control it** with the panel's buttons, `/skip` or `/stop`
 
 ## Troubleshooting
 
-**"Voice reading is not configured"**
+**"The bot's owner still needs to add an ElevenLabs API key"**
 - Ensure `TTS_PROVIDER=elevenlabs` and `ELEVENLABS_API_KEY` are set and valid
 
-**"Missing permissions"**
-- Confirm the bot has Connect, Speak, and Use Voice Activity in the voice channel, and can view the text channel and read message history
+**"Ask an admin to give me…"**
+- Give the bot the listed permissions in that voice or text channel
 
-**"Connection timeout"**
+**"I couldn't join"**
 - The voice channel may be full or restricted; check Discord's status and try again
 
 **No audio playback**
@@ -224,15 +206,18 @@ The bot logs connection status, TTS activity, and errors to the console. If `LOG
 ```
 voice-read-bot/
 ├── src/
-│   ├── commands/
-│   │   ├── read.ts                 # Main /read command
-│   │   ├── voice.ts                # Per-user TTS voice assignment
-│   │   └── servers.ts              # Dev-only /servers command
+│   ├── commands/                   # One file per slash command
+│   │   ├── index.ts                # Command list
+│   │   ├── panelButtons.ts         # Control panel buttons
+│   │   └── shared.ts               # Replies and who-can-control checks
 │   ├── services/
 │   │   ├── voice/
 │   │   │   ├── VoiceReadManager.ts # Core voice session + queue logic
-│   │   │   ├── UserVoiceStore.ts   # Per-user voice assignments
+│   │   │   ├── elevenlabs.ts       # Text-to-speech requests
+│   │   │   ├── panel.ts            # Control panel message
+│   │   │   ├── speed.ts            # Speaking speed (ffmpeg)
 │   │   │   └── EmojiProcessor.ts   # Emoji → spoken-text conversion
+│   │   ├── storage/                # Saved voices and settings (data/)
 │   │   └── logging/
 │   │       └── index.ts            # Console logger
 │   ├── types/
@@ -241,7 +226,8 @@ voice-read-bot/
 │   │   └── discordLogger.ts        # Optional Discord channel logging
 │   ├── config.ts                   # Env config + voice/model tables
 │   ├── index.ts                    # Bot entry point & event handlers
-│   └── deploy-commands.ts          # Slash command registration
+│   ├── registerCommands.ts         # Slash command registration (runs at startup)
+│   └── deploy-commands.ts          # Register commands without starting the bot
 ├── docs/                           # Deployment & setup guides
 ├── discloud.config                 # Discloud build/run configuration
 ├── package.json

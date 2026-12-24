@@ -18,6 +18,9 @@ dist/
 .env
 .env.*
 
+# Saved voices and settings — never overwrite the live bot's copy with a local one
+data/
+
 # Documentation & website (not needed to run the bot)
 docs/
 *.md

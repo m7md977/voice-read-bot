@@ -1,11 +1,10 @@
-import { Client, GatewayIntentBits, Events, Collection, ChatInputCommandInteraction } from 'discord.js';
+import { Client, GatewayIntentBits, Events, MessageFlags } from 'discord.js';
 import { voiceReadManager } from './services/voice/VoiceReadManager';
 import { logger } from './services/logging';
 import config from './config';
-import * as readCommand from './commands/read';
-import * as voiceCommand from './commands/voice';
-import * as serversCommand from './commands/servers';
-import { Command } from './types/Command';
+import { commands } from './commands';
+import { handlePanelButton } from './commands/panelButtons';
+import { registerCommands } from './registerCommands';
 import { initializeDiscordLogger, getDiscordLogger } from './utils/discordLogger';
 
 // Create a new client instance
@@ -15,20 +14,15 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildVoiceStates,
-    // Required to receive MessageReactionAdd for the skip/stop reaction controls
-    GatewayIntentBits.GuildMessageReactions,
   ],
 });
-
-// Command collection
-const commands = new Collection<string, Command>();
-commands.set(readCommand.data.name, readCommand as Command);
-commands.set(voiceCommand.data.name, voiceCommand as Command);
-commands.set(serversCommand.data.name, serversCommand as Command);
 
 client.once(Events.ClientReady, async () => {
   logger.info('BOT', `Ready! Logged in as ${client.user?.tag}`);
   logger.info('BOT', `Voice Read Bot is active in ${client.guilds.cache.size} servers`);
+  
+  // Keep the commands shown in Discord in step with the running code
+  await registerCommands().catch(error => logger.error('BOT', 'Could not register slash commands', error));
   
   // Initialize Discord logger
   initializeDiscordLogger(client);
@@ -52,8 +46,26 @@ client.once(Events.ClientReady, async () => {
   client.user?.setActivity('/read', { type: 0 }); // 0 is ActivityType.Playing
 });
 
-// Handle slash command interactions
+// Handle slash commands, their suggestions, and the control panel buttons
 client.on(Events.InteractionCreate, async interaction => {
+  if (interaction.isAutocomplete()) {
+    try {
+      await commands.get(interaction.commandName)?.autocomplete?.(interaction);
+    } catch (error) {
+      logger.warn('BOT', `Suggestions failed for ${interaction.commandName}`, error);
+    }
+    return;
+  }
+
+  if (interaction.isButton()) {
+    try {
+      await handlePanelButton(interaction);
+    } catch (error) {
+      logger.error('BOT', 'Error handling a panel button', error, interaction.guild ?? undefined);
+    }
+    return;
+  }
+
   if (!interaction.isChatInputCommand()) return;
 
   const command = commands.get(interaction.commandName);
@@ -69,9 +81,9 @@ client.on(Events.InteractionCreate, async interaction => {
     logger.error('BOT', `Error executing command ${interaction.commandName}`, error, interaction.guild ?? undefined);
     
     const errorReply = {
-      content: 'There was an error while executing this command!',
-      ephemeral: true,
-    };
+      content: '❌ Something went wrong. Please try again.',
+      flags: MessageFlags.Ephemeral,
+    } as const;
 
     if (interaction.replied || interaction.deferred) {
       await interaction.followUp(errorReply);
@@ -94,8 +106,8 @@ client.on(Events.MessageCreate, async message => {
   
   try {
     // Check if there's an active voice reading session for this text channel
-    const sessionInfo = voiceReadManager.findSessionByTextChannel(message.channel.id);
-    if (!sessionInfo) return;
+    const session = voiceReadManager.findSessionByTextChannel(message.guild.id, message.channelId);
+    if (!session) return;
     
     // Get nickname (display name) or fallback to username
     const member = message.member;
@@ -107,14 +119,7 @@ client.on(Events.MessageCreate, async message => {
     }
     
     // Enqueue the message for reading
-    await voiceReadManager.enqueue(
-      sessionInfo.guildId,
-      sessionInfo.voiceChannelId,
-      message.content,
-      displayName,
-      message.author.id,
-      message.id
-    );
+    await session.enqueue(message.content, displayName, message.author.id, message.id);
     
   } catch (error) {
     logger.error('MESSAGE_HANDLER', 'Error processing message for voice reading', error, message.guild);
@@ -126,7 +131,7 @@ client.on(Events.MessageDelete, message => {
   if (!message.guild) return;
   
   try {
-    const removed = voiceReadManager.removeMessage(message.channelId, message.id);
+    const removed = voiceReadManager.findSessionByTextChannel(message.guild.id, message.channelId)?.removeById(message.id);
     if (removed) {
       logger.debug('MESSAGE_HANDLER', `Removed deleted message ${message.id} from voice reading`);
     }
@@ -140,50 +145,17 @@ client.on(Events.MessageUpdate, (oldMessage, newMessage) => {
   if (!newMessage.guild) return;
   
   try {
+    const session = voiceReadManager.findSessionByTextChannel(newMessage.guild.id, newMessage.channelId);
+    if (!session) return;
+    
     if (typeof newMessage.content === 'string' && newMessage.content.trim()) {
-      voiceReadManager.updateMessage(newMessage.channelId, newMessage.id, newMessage.content);
+      session.updateById(newMessage.id, newMessage.content);
     } else {
       // Content removed/embed-only edit — treat as a delete for queue purposes
-      voiceReadManager.removeMessage(newMessage.channelId, newMessage.id);
+      session.removeById(newMessage.id);
     }
   } catch (error) {
     logger.error('MESSAGE_HANDLER', 'Error handling message edit', error, newMessage.guild);
-  }
-});
-
-// Handle reaction controls on the voice reading status message (⏭️ skip / ⏹️ stop)
-client.on(Events.MessageReactionAdd, async (reaction, user) => {
-  try {
-    if (user.bot) return;
-    
-    // Resolve partial reactions before matching
-    if (reaction.partial) {
-      await reaction.fetch();
-    }
-    
-    // Match emojis, ignoring variation selectors (⏭️ vs ⏭)
-    const emojiName = (reaction.emoji.name ?? '').replace(/\uFE0F/g, '');
-    const isSkip = emojiName === '⏭';
-    const isStop = emojiName === '⏹';
-    if (!isSkip && !isStop) return;
-    
-    if (!reaction.message.guild) return;
-    
-    const session = voiceReadManager.findSessionByStatusMessage(reaction.message.channelId, reaction.message.id);
-    if (!session) return;
-    
-    // Keep the control message clean: remove the reaction it matched
-    void reaction.users.remove(user.id).catch(() => { /* needs Manage Messages for others' reactions */ });
-    
-    if (isSkip) {
-      const skipped = voiceReadManager.skipCurrent(session.guild.id, session.voiceChannel.id);
-      logger.info('REACTION_CONTROLS', `${user.username} requested skip via reaction (${skipped ? 'skipped' : 'nothing playing'})`);
-    } else {
-      voiceReadManager.stopSession(session.guild.id, session.voiceChannel.id);
-      logger.info('REACTION_CONTROLS', `${user.username} stopped the session via reaction`);
-    }
-  } catch (error) {
-    logger.error('REACTION_CONTROLS', 'Error handling reaction control', error);
   }
 });
 
@@ -272,8 +244,7 @@ client.on(Events.GuildDelete, async guild => {
   
   // Clean up any active voice reading sessions for this guild so their
   // timers and voice connections don't leak after we've left.
-  const stoppedSessions = voiceReadManager.stopAllSessionsForGuild(guild.id);
-  logger.info('GUILD_LEAVE', `Cleaned up ${stoppedSessions} active session(s) for guild ${guild.id}`);
+  voiceReadManager.stopSession(guild.id);
 });
 
 // Graceful shutdown

@@ -1,152 +1,170 @@
-import { ChatInputCommandInteraction, PermissionFlagsBits } from 'discord.js';
-import { findVoiceById, isKnownVoiceId, ELEVENLABS_VOICE_CHOICES } from '../config';
-import { userVoiceStore } from '../services/voice/UserVoiceStore';
+import { AutocompleteInteraction, ChatInputCommandInteraction, Guild, MessageFlags, User } from 'discord.js';
+import config, { ELEVENLABS_VOICES, ELEVENLABS_VOICE_CHOICES, findVoiceById, isKnownVoiceId } from '../config';
 import { logger } from '../services/logging';
+import { guildSettingsStore } from '../services/storage/GuildSettingsStore';
+import { PRIVATE_VOICE, userVoiceStore } from '../services/storage/UserVoiceStore';
+import { checkVoice, isVoiceIdFormat } from '../services/voice/elevenlabs';
+import { Command } from '../types/Command';
+import { isServerAdmin, replyPrivately } from './shared';
 
-type VoiceAction = 'set' | 'clear' | 'show';
+const SERVER_VOICE = 'server';
 
-export const data = {
+const userOption = {
+  name: 'user',
+  description: 'Admins only: do this for someone else',
+  type: 6 // USER
+} as const;
+
+export const data: Command['data'] = {
   name: 'voice',
-  description: 'Assign a TTS voice to yourself (admins can also assign to others)',
+  description: 'The voice that reads your messages',
   options: [
     {
-      name: 'action',
-      description: 'Set, clear, or show a user voice',
-      type: 3, // STRING
-      required: true,
-      choices: [
-        { name: 'Set voice', value: 'set' },
-        { name: 'Clear voice (use session default)', value: 'clear' },
-        { name: 'Show current voice', value: 'show' }
+      name: 'choose',
+      description: 'Pick the voice that reads your messages',
+      type: 1, // SUB_COMMAND
+      options: [
+        {
+          name: 'voice',
+          description: 'Pick from the list',
+          type: 3, // STRING
+          required: true,
+          autocomplete: true
+        },
+        userOption
       ]
     },
     {
-      name: 'voice',
-      description: 'Voice to assign (required when setting)',
-      type: 3, // STRING
-      required: false,
-      choices: ELEVENLABS_VOICE_CHOICES
+      name: 'add',
+      description: 'Use your own ElevenLabs voice. Nobody else can use it',
+      type: 1, // SUB_COMMAND
+      options: [
+        {
+          name: 'id',
+          description: 'The Voice ID from ElevenLabs. Nobody else sees it',
+          type: 3, // STRING
+          required: true,
+          max_length: 100
+        },
+        userOption
+      ]
     },
     {
-      name: 'user',
-      description: 'User to assign a voice to - admin only, defaults to you',
-      type: 6, // USER
-      required: false
+      name: 'remove',
+      description: 'Delete your own voice from the bot',
+      type: 1, // SUB_COMMAND
+      options: [userOption]
     }
   ]
 };
 
-function assertNever(value: never): never {
-  throw new Error(`Unhandled voice action: ${String(value)}`);
+export async function autocomplete(interaction: AutocompleteInteraction): Promise<void> {
+  const typed = interaction.options.getFocused().toLowerCase();
+  const targetId = interaction.options.get('user')?.value ?? interaction.user.id;
+
+  const choices = [{ name: '↩️ Server voice (no personal voice)', value: SERVER_VOICE }];
+  // A private voice is only ever offered to the person it belongs to
+  if (targetId === interaction.user.id && userVoiceStore.getPrivate(interaction.user.id)) {
+    choices.unshift({ name: '🔒 My private voice', value: PRIVATE_VOICE });
+  }
+  choices.push(...ELEVENLABS_VOICE_CHOICES);
+
+  await interaction.respond(choices.filter(choice => choice.name.toLowerCase().includes(typed)).slice(0, 25));
 }
 
 export async function execute(interaction: ChatInputCommandInteraction): Promise<void> {
-  if (!interaction.guild) {
-    await interaction.reply({ content: 'This command can only be used in a server.', ephemeral: true });
-    return;
-  }
+  const { guild } = interaction;
+  if (!guild) return replyPrivately(interaction, 'Use this in a server.');
 
-  const action = interaction.options.getString('action', true) as VoiceAction;
-  const targetUser = interaction.options.getUser('user') ?? interaction.user;
-  const voiceId = interaction.options.getString('voice');
-  const isSelf = targetUser.id === interaction.user.id;
-  const targetLabel = isSelf ? 'your' : `${targetUser}'s`;
-
-  // Everyone can manage their own voice; managing someone else's requires admin
-  const isAdmin = Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild));
-  if (!isSelf && action !== 'show' && !isAdmin) {
-    await interaction.reply({
-      content: '🔒 You can only change **your own** voice. Ask a server admin to set voices for other users.',
-      ephemeral: true
-    });
-    return;
-  }
-
-  // For other users, make sure they are actually a member of this server
-  if (!isSelf && action !== 'show') {
-    try {
-      await interaction.guild.members.fetch(targetUser.id);
-    } catch {
-      await interaction.reply({
-        content: '❌ That user is not a member of this server.',
-        ephemeral: true
-      });
-      return;
+  const target = interaction.options.getUser('user') ?? interaction.user;
+  if (target.id !== interaction.user.id) {
+    if (!isServerAdmin(interaction)) {
+      return replyPrivately(interaction, '🔒 You can only change your own voice.');
+    }
+    if (target.bot || !await guild.members.fetch(target.id).catch(() => null)) {
+      return replyPrivately(interaction, '❌ Pick a member of this server.');
     }
   }
 
-  try {
-    switch (action) {
-      case 'set': {
-        if (!voiceId) {
-          await interaction.reply({
-            content: '❌ Choose a **voice** when using `action:set`.',
-            ephemeral: true
-          });
-          return;
-        }
-
-        if (!isKnownVoiceId(voiceId)) {
-          await interaction.reply({
-            content: '❌ That voice is not available. Pick one from the list.',
-            ephemeral: true
-          });
-          return;
-        }
-
-        userVoiceStore.set(interaction.guild.id, targetUser.id, voiceId);
-        const selectedVoice = findVoiceById(voiceId);
-
-        await interaction.reply({
-          content: `🗣️ Set ${targetLabel} reading voice to **${selectedVoice?.name || 'selected voice'}**.\nMessages from ${isSelf ? 'you' : targetUser} will use this voice. Use \`/voice action:clear\` to go back to the session default.`,
-          ephemeral: true
-        });
-        return;
-      }
-      case 'clear': {
-        const cleared = userVoiceStore.clear(interaction.guild.id, targetUser.id);
-        if (!cleared) {
-          await interaction.reply({
-            content: `ℹ️ ${isSelf ? 'You don\'t' : `${targetUser} doesn't`} have a personal voice assigned.`,
-            ephemeral: true
-          });
-          return;
-        }
-
-        await interaction.reply({
-          content: `♻️ Cleared ${targetLabel} personal voice. Messages will use the session default from \`/read\`.`,
-          ephemeral: true
-        });
-        return;
-      }
-      case 'show': {
-        const assignedVoiceId = userVoiceStore.get(interaction.guild.id, targetUser.id);
-        if (!assignedVoiceId) {
-          await interaction.reply({
-            content: `ℹ️ ${isSelf ? 'You don\'t' : `${targetUser} doesn't`} have a personal voice. The session voice from \`/read\` will be used.`,
-            ephemeral: true
-          });
-          return;
-        }
-
-        const selectedVoice = findVoiceById(assignedVoiceId);
-        await interaction.reply({
-          content: `🗣️ ${isSelf ? 'Your' : `${targetUser}'s`} reading voice is **${selectedVoice?.name || assignedVoiceId}**.`,
-          ephemeral: true
-        });
-        return;
-      }
-      default:
-        assertNever(action);
-    }
-  } catch (error) {
-    logger.error('VOICE_COMMAND', 'Error executing /voice command', error, interaction.guild);
-    if (interaction.replied || interaction.deferred) {
-      return;
-    }
-    await interaction.reply({
-      content: '❌ Could not update the voice assignment. Please try again.',
-      ephemeral: true
-    });
+  switch (interaction.options.getSubcommand()) {
+    case 'choose': return choose(interaction, guild, target);
+    case 'add': return add(interaction, guild, target);
+    case 'remove': return remove(interaction, target);
   }
+}
+
+async function choose(interaction: ChatInputCommandInteraction, guild: Guild, target: User): Promise<void> {
+  const isSelf = target.id === interaction.user.id;
+  const whose = isSelf ? 'Your messages' : `Messages from ${target}`;
+  const picked = interaction.options.getString('voice', true).trim();
+
+  if (picked === SERVER_VOICE) {
+    userVoiceStore.reset(guild.id, target.id);
+    return replyPrivately(interaction, `✅ ${whose} will use the server voice.`);
+  }
+
+  if (picked === PRIVATE_VOICE && isSelf && userVoiceStore.getPrivate(target.id)) {
+    userVoiceStore.choose(guild.id, target.id, PRIVATE_VOICE);
+    return replyPrivately(interaction, '✅ Your messages will use 🔒 your private voice.');
+  }
+
+  // Typing "george" and pressing Enter works too
+  const typedName = picked.toLowerCase();
+  const voice = findVoiceById(picked) ??
+    (Object.hasOwn(ELEVENLABS_VOICES, typedName) ? ELEVENLABS_VOICES[typedName] : undefined);
+  if (!voice) {
+    return replyPrivately(interaction, '❌ Pick a voice from the list. To use your own ElevenLabs voice, use `/voice add`.');
+  }
+  userVoiceStore.choose(guild.id, target.id, voice.id);
+  return replyPrivately(interaction, `✅ ${whose} will use **${voice.name}**.`);
+}
+
+async function add(interaction: ChatInputCommandInteraction, guild: Guild, target: User): Promise<void> {
+  const isSelf = target.id === interaction.user.id;
+  const voiceId = interaction.options.getString('id', true).trim();
+
+  if (!isVoiceIdFormat(voiceId)) {
+    return replyPrivately(interaction, '❌ That doesn\'t look like a Voice ID. In ElevenLabs, open **Voices**, find your voice, and choose **Copy voice ID** from its menu.');
+  }
+  if (isKnownVoiceId(voiceId) || voiceId === config.elevenLabsVoiceId) {
+    return replyPrivately(interaction, 'ℹ️ That voice is shared with everyone, so it can\'t be made private. Pick it with `/voice choose`.');
+  }
+  // An admin of one server must not replace a voice someone set up for themselves
+  const current = userVoiceStore.getPrivate(target.id);
+  if (!isSelf && current && current.addedBy !== interaction.user.id) {
+    return replyPrivately(interaction, `🔒 ${target} already has a private voice. Only they can change it.`);
+  }
+  const taken = '🔒 That voice belongs to someone else.';
+  if (userVoiceStore.isOwnedByAnother(voiceId, target.id)) return replyPrivately(interaction, taken);
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const problem = await checkVoice(voiceId, guildSettingsStore.get(guild.id).model);
+  if (problem) {
+    return replyPrivately(interaction, problem.status === 404
+      ? '❌ ElevenLabs can\'t find that voice. It must be in the same ElevenLabs account as the bot\'s API key.'
+      : `❌ ElevenLabs didn't accept that voice (\`${problem.code}\`). Nothing was saved.`);
+  }
+
+  if (!userVoiceStore.addPrivate(guild.id, target.id, voiceId, interaction.user.id)) {
+    return replyPrivately(interaction, taken);
+  }
+  logger.info('VOICE_COMMAND', `Private voice saved for user ${target.id}`);
+  return replyPrivately(interaction, isSelf
+    ? '✅ Your messages will now be read in your own voice.\n🔒 Only you can use it. In other servers, pick it with `/voice choose`.'
+    : `✅ Messages from ${target} will now use that voice.\n🔒 Only ${target} can use it.`);
+}
+
+async function remove(interaction: ChatInputCommandInteraction, target: User): Promise<void> {
+  const isSelf = target.id === interaction.user.id;
+  const current = userVoiceStore.getPrivate(target.id);
+
+  if (!isSelf && current && current.addedBy !== interaction.user.id) {
+    return replyPrivately(interaction, `🔒 Only ${target} can remove their private voice.`);
+  }
+  if (!current) {
+    return replyPrivately(interaction, `ℹ️ ${isSelf ? 'You don\'t' : `${target} doesn't`} have a private voice saved.`);
+  }
+  userVoiceStore.removePrivate(target.id);
+  logger.info('VOICE_COMMAND', `Private voice removed for user ${target.id}`);
+  return replyPrivately(interaction, `🗑️ Deleted ${isSelf ? 'your' : `${target}'s`} private voice from the bot. It is still in ElevenLabs.`);
 }

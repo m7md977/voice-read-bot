@@ -60,7 +60,7 @@ GLOBAL_COMMANDS=true
 TTS_PROVIDER=elevenlabs
 ELEVENLABS_API_KEY=your_actual_elevenlabs_api_key
 ELEVENLABS_VOICE_ID=21m00Tcm4TlvDq8ikWAM
-ELEVENLABS_TTS_MODEL_ID=eleven_flash_v2_5
+ELEVENLABS_TTS_MODEL_ID=eleven_v4_turbo
 ```
 
 **Optional** (if you want bypass role):
@@ -162,7 +162,7 @@ node dist/deploy-commands.js
 ### **2. Verify Bot is Online**
 1. Check Discloud dashboard - status should be **"Online"** (green)
 2. Check Discord - bot should show as online
-3. Test command: `/read action:start` in a voice channel
+3. Test command: `/read` in a voice channel
 
 ### **3. Monitor Logs**
 In Discloud dashboard → Logs, you should see:
@@ -278,7 +278,7 @@ Before uploading to Discloud:
 - [ ] Set all environment variables in dashboard
 - [ ] Start bot
 - [ ] Deploy slash commands
-- [ ] Test `/read action:start` in Discord
+- [ ] Test `/read` in Discord
 - [ ] Monitor logs for errors
 
 ---

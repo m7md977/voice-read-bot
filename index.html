@@ -363,7 +363,7 @@
                 </div>
                 <div class="step">
                     <div class="num">2</div>
-                    <h3>Run <code>/read start</code></h3>
+                    <h3>Run <code>/read</code></h3>
                     <p>Join a voice channel, then run the command in the text channel you want read.</p>
                 </div>
                 <div class="step">
@@ -395,12 +395,12 @@
                 <article class="feat tall accent">
                     <span class="ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M8 6v12M4 9v6M16 6v12M20 9v6"/></svg></span>
                     <h3>Natural, clear speech</h3>
-                    <p>High-quality synthesis that sounds like a person reading — not a robot. Choose a faster or higher-quality model per session.</p>
+                    <p>High-quality synthesis that sounds like a person reading — not a robot. Runs on Eleven v4 Turbo, with a higher-quality option in settings.</p>
                 </article>
                 <article class="feat">
                     <span class="ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg></span>
-                    <h3>Your voice, your model</h3>
-                    <p>Set a default, or switch voice and model on the fly with command options.</p>
+                    <h3>Your own voice</h3>
+                    <p>Pick a voice for your messages, or add your own ElevenLabs clone. Only you can use it.</p>
                 </article>
                 <article class="feat">
                     <span class="ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4 4 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/></svg></span>
@@ -437,17 +437,17 @@
     <section class="block" id="commands">
         <div class="wrap demo-grid">
             <div class="head" style="margin:0">
-                <span class="eyebrow">One command</span>
-                <h2>Everything runs through <span style="color:var(--blue-ink)">/read</span></h2>
-                <p>Start, stop, pause, resume, skip, clear the queue, or check status — all from a single slash command.</p>
+                <span class="eyebrow">Simple commands</span>
+                <h2>Just type <span style="color:var(--blue-ink)">/read</span></h2>
+                <p>One command starts it. Pause, skip and stop are buttons right in the chat.</p>
                 <div class="cmdlist">
-                    <span><b>/read</b> start</span>
-                    <span><b>/read</b> pause</span>
-                    <span><b>/read</b> resume</span>
-                    <span><b>/read</b> skip</span>
-                    <span><b>/read</b> clear</span>
-                    <span><b>/read</b> status</span>
-                    <span><b>/read</b> stop</span>
+                    <span><b>/read</b></span>
+                    <span><b>/skip</b></span>
+                    <span><b>/stop</b></span>
+                    <span><b>/voice</b> choose</span>
+                    <span><b>/voice</b> add</span>
+                    <span><b>/settings</b></span>
+                    <span><b>/help</b></span>
                 </div>
             </div>
 
@@ -457,7 +457,7 @@
                     <div class="msg">
                         <div class="av u">S</div>
                         <div>
-                            <div class="who">Senku <span class="t">used <span class="cmd">/read start voice:George</span></span></div>
+                            <div class="who">Senku <span class="t">used <span class="cmd">/read</span></span></div>
                         </div>
                     </div>
                     <div class="msg">
@@ -465,8 +465,8 @@
                         <div>
                             <div class="who">Voice Read Bot <span class="tag">BOT</span></div>
                             <div class="embed">
-                                <div class="et">🎙️ Voice Reading Started</div>
-                                <div class="ef">Now reading <b>#general</b> in <b>General</b> · Voice: George 🇬🇧 · Model: Flash v2.5</div>
+                                <div class="et">🔊 Reading this channel</div>
+                                <div class="ef">In <b>General</b> · Send a message here and I will read it aloud.</div>
                             </div>
                         </div>
                     </div>

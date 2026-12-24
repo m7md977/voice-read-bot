@@ -68,7 +68,7 @@ npm run deploy-commands
 
 In Discord:
 1. Join a voice channel
-2. Type: `/read action:start`
+2. Type: `/read`
 3. Send a message in the text channel
 4. Bot should read it aloud! 🎉
 

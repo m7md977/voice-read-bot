@@ -82,7 +82,7 @@ Set these in Discloud dashboard AFTER uploading.
 4. **Configure** (1 min): Set environment variables
 5. **Start** (30 sec): Click start button
 6. **Deploy Commands** (30 sec): Register slash commands
-7. **Test** (1 min): Try `/read action:start`
+7. **Test** (1 min): Try `/read`
 
 **Total**: ~6 minutes
 

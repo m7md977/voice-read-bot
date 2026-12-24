@@ -1,10 +1,7 @@
-import { ChatInputCommandInteraction } from 'discord.js';
+import { AutocompleteInteraction, ChatInputCommandInteraction, RESTPostAPIChatInputApplicationCommandsJSONBody } from 'discord.js';
 
 export interface Command {
-  data: {
-    name: string;
-    description: string;
-    options?: any[];
-  };
-  execute: (interaction: ChatInputCommandInteraction) => Promise<void>;
+  data: RESTPostAPIChatInputApplicationCommandsJSONBody;
+  execute: (interaction: ChatInputCommandInteraction) => Promise<unknown>;
+  autocomplete?: (interaction: AutocompleteInteraction) => Promise<void>;
 }

@@ -119,100 +119,46 @@ export const ELEVENLABS_VOICES: { [key: string]: ElevenLabsVoice } = {
   }
 };
 
-// Available ElevenLabs models and their settings
+// Text-to-speech models offered in /settings
 export interface ElevenLabsModel {
   id: string;
   name: string;
   description: string;
-  isRealTime: boolean;
   defaultSettings: {
     stability: number;
     similarity_boost: number;
-    style?: number;
-    use_speaker_boost?: boolean;
   };
 }
+
+export const DEFAULT_MODEL_ID = 'eleven_v4_turbo';
 
 export const ELEVENLABS_MODELS: { [key: string]: ElevenLabsModel } = {
   'eleven_v4_turbo': {
     id: 'eleven_v4_turbo',
-    name: 'Eleven v4 Turbo',
-    description: 'Most expressive real-time model — 90+ languages (~100ms)',
-    isRealTime: true,
-    defaultSettings: {
-      // v4 only uses stability + similarity (no style / speaker boost)
-      stability: 0.5,
-      similarity_boost: 0.75
-    }
-  },
-  'eleven_flash_v2_5': {
-    id: 'eleven_flash_v2_5',
-    name: 'Eleven Flash v2.5',
-    description: 'Fastest & cheapest — good quality (40k chars/~40min)',
-    isRealTime: true,
-    defaultSettings: {
-      stability: 0.5,
-      similarity_boost: 0.7
-    }
+    name: 'v4 Turbo',
+    description: 'recommended: natural and fast',
+    defaultSettings: { stability: 0.5, similarity_boost: 0.75 }
   },
   'eleven_v4': {
     id: 'eleven_v4',
-    name: 'Eleven v4',
-    description: 'Highest quality & expressiveness — 90+ languages (10k chars/~10min)',
-    isRealTime: false,
-    defaultSettings: {
-      // v4 only uses stability + similarity (no style / speaker boost)
-      stability: 0.5,
-      similarity_boost: 0.75
-    }
+    name: 'v4',
+    description: 'best quality, costs about double',
+    defaultSettings: { stability: 0.5, similarity_boost: 0.75 }
   },
-  'eleven_v3_conversational': {
-    id: 'eleven_v3_conversational',
-    name: 'Eleven v3 Conversational',
-    description: 'Expressive real-time model — 70+ languages (~165ms)',
-    isRealTime: true,
-    defaultSettings: {
-      stability: 0.5, // v3 family only accepts 0.0, 0.5, or 1.0
-      similarity_boost: 0.7,
-      style: 0.7,
-      use_speaker_boost: true
-    }
-  },
-  'eleven_v3': {
-    id: 'eleven_v3',
-    name: 'Eleven v3',
-    description: 'Expressive high quality — 70+ languages (5k chars/~5min)',
-    isRealTime: false,
-    defaultSettings: {
-      stability: 0.5, // v3 only accepts 0.0, 0.5, or 1.0
-      similarity_boost: 0.7,
-      style: 0.7,
-      use_speaker_boost: true
-    }
-  },
-  'eleven_multilingual_v2': {
-    id: 'eleven_multilingual_v2',
-    name: 'Eleven Multilingual v2',
-    description: 'Stable long-form quality — 29 languages (10k chars/~10min)',
-    isRealTime: false,
-    defaultSettings: {
-      stability: 0.7,
-      similarity_boost: 0.7
-    }
-  },
-  'eleven_turbo_v2_5': {
-    id: 'eleven_turbo_v2_5',
-    name: 'Eleven Turbo v2.5 (legacy)',
-    description: 'Older low-latency model — prefer Flash v2.5 or v4 Turbo (40k chars/~40min)',
-    isRealTime: true,
-    defaultSettings: {
-      stability: 0.5,
-      similarity_boost: 0.7
-    }
+  'eleven_flash_v2_5': {
+    id: 'eleven_flash_v2_5',
+    name: 'Flash v2.5',
+    description: 'older and simpler, quickest to start',
+    defaultSettings: { stability: 0.5, similarity_boost: 0.7 }
   }
   // NOTE: only text-to-speech model_ids belong here. STS / TTV / Scribe / Music
   // models fail on the text-to-speech endpoint and must not be listed.
 };
+
+/** Falls back to the default for unset, retired or unknown model IDs (e.g. eleven_turbo_v2_5) */
+export function resolveModel(modelId?: string): ElevenLabsModel {
+  return (modelId && ELEVENLABS_MODELS[modelId]) || ELEVENLABS_MODELS[DEFAULT_MODEL_ID];
+}
 
 export function findVoiceById(voiceId: string): ElevenLabsVoice | undefined {
   return Object.values(ELEVENLABS_VOICES).find(voice => voice.id === voiceId);
@@ -226,6 +172,8 @@ export const ELEVENLABS_VOICE_CHOICES = Object.values(ELEVENLABS_VOICES).map(voi
   name: `${voice.name} - ${voice.description}`.slice(0, 100),
   value: voice.id
 }));
+
+export const FALLBACK_VOICE_ID = ELEVENLABS_VOICES.rachel.id;
 
 interface Config {
   botToken: string;
